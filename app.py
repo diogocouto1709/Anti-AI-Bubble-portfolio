@@ -1,0 +1,135 @@
+"""Anti-AI Bubble Portfolio: Streamlit app.
+Same data, rules and formulas as the group notebook."""
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import streamlit as st
+import yfinance as yf
+
+ALL_TICKERS = ['PG', 'KO', 'WMT', 'JNJ', 'MRK', 'AWK', 'MCD']
+SPY, RSP = 'SPY', 'RSP'
+
+st.set_page_config(page_title="Anti-AI Bubble Portfolio", layout="wide")
+st.title("Anti-AI Bubble Portfolio")
+st.write("Equal-weighted portfolio of US companies outside the AI theme, rebalanced every month, "
+         "compared with the S&P 500 (SPY) and the S&P 500 Equal Weight (RSP). "
+         "Data: Yahoo Finance, monthly, prices adjusted for dividends and splits.")
+
+
+# DATA (downloaded once and cached)
+@st.cache_data(ttl=24 * 3600)
+def load_data():
+    start, end = "2010-01-01", "2026-01-01"          # end is exclusive -> December 2025
+    prices = yf.download(ALL_TICKERS + [SPY, RSP], start=start, end=end,
+                         interval='1mo', auto_adjust=True, progress=False)['Close']
+    prices = prices.tz_localize(None)
+    irx = yf.download('^IRX', start=start, end=end,
+                      interval='1mo', auto_adjust=False, progress=False)['Close']['^IRX']
+    irx = irx.tz_localize(None)
+    return prices, irx
+
+
+# ASSUMPTIONS CHOSEN BY THE USER
+st.sidebar.header("Assumptions")
+tickers = st.sidebar.multiselect("Stocks in the portfolio", ALL_TICKERS, default=ALL_TICKERS)
+years = st.sidebar.slider("Sample period", 2010, 2025, (2010, 2025))
+tc_bps = st.sidebar.slider("Transaction cost (basis points per trade)", 0, 100, 5)
+tc = tc_bps / 10000
+
+if len(tickers) < 2:
+    st.warning("Choose at least 2 stocks.")
+    st.stop()
+
+try:
+    prices, irx = load_data()
+except Exception as e:
+    st.error(f"Could not download data from Yahoo Finance: {e}")
+    st.stop()
+
+# keep the chosen period (one extra month before the start, to compute the first return)
+first = pd.Timestamp(f"{years[0]}-01-01") - pd.DateOffset(months=1)
+last = pd.Timestamp(f"{years[1]}-12-01")
+prices = prices.loc[first:last]
+irx = irx.loc[first:last]
+
+# RETURNS AND RISK-FREE RATE (as in the notebook)
+returns = prices[tickers].pct_change().dropna()
+benchmark_returns = prices[[SPY, RSP]].pct_change().dropna()
+rf = (irx.shift(1) / 100 / 12).reindex(returns.index)
+
+# BACKTEST: 1/n weights, rebalanced every month, cost = tc x turnover
+n_assets = len(tickers)
+weights_target = np.ones(n_assets) * (1 / n_assets)
+p_gross = pd.Series(np.dot(weights_target, returns.T), index=returns.index)
+weights_drift = (weights_target * (1 + returns)).div(1 + p_gross, axis=0)
+turnover = (weights_drift - weights_target).abs().sum(axis=1)
+turnover.iloc[0] += 1                                  # initial purchase
+p = (p_gross - tc * turnover).rename('Portfolio')
+s_spy = benchmark_returns[SPY]
+s_rsp = benchmark_returns[RSP]
+
+
+# PERFORMANCE MEASURES (same formulas as the notebook)
+def standalone(r, rf):
+    ex_r = r - rf
+    cum_r = (1 + r).cumprod()
+    return [100 * 12 * r.mean(), 100 * np.sqrt(12) * r.std(),
+            (12 * ex_r.mean()) / (np.sqrt(12) * ex_r.std()),
+            100 * (cum_r / cum_r.cummax() - 1).min(), 100 * r.min()]
+
+
+def relative(r, b, rf):
+    ex_r, ex_b = r - rf, b - rf
+    beta = ex_r.cov(ex_b) / ex_b.var()
+    alpha = ex_r.mean() - beta * ex_b.mean()
+    te = r - b
+    ir = (12 * te.mean()) / (np.sqrt(12) * te.std())
+    return [beta, 1200 * alpha, ir, 100 * np.sqrt(12) * te.std()]
+
+
+table_1 = pd.DataFrame({'Portfolio': standalone(p, rf), 'SPY': standalone(s_spy, rf),
+                        'RSP': standalone(s_rsp, rf)},
+                       index=['Annualized return (%)', 'Volatility (%)', 'Sharpe ratio',
+                              'Max drawdown (%)', 'Worst month (%)'])
+table_2 = pd.DataFrame({'vs SPY': relative(p, s_spy, rf), 'vs RSP': relative(p, s_rsp, rf)},
+                       index=['Beta', 'Alpha (% p.a.)', 'Information ratio', 'Tracking error (% p.a.)'])
+
+# CUMULATIVE PERFORMANCE (all start at 1)
+perf = pd.concat([p, s_spy, s_rsp], axis=1)
+cum = (1 + perf).cumprod()
+cum.loc[perf.index[0] - pd.DateOffset(months=1)] = 1
+cum = cum.sort_index()
+
+# OUTPUT
+st.subheader(f"Cumulative performance, {years[0]}-{years[1]} (start = 1)")
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
+ax1.plot(cum['Portfolio'], label='Portfolio (net of costs)', color='purple')
+ax1.plot(cum[SPY], label='S&P 500 (SPY)', color='grey')
+ax1.set_title('Portfolio vs S&P 500'); ax1.set_ylabel('Value of 1 dollar invested'); ax1.legend()
+ax2.plot(cum['Portfolio'], label='Portfolio (net of costs)', color='purple')
+ax2.plot(cum[RSP], label='S&P 500 Equal Weight (RSP)', color='orange')
+ax2.set_title('Portfolio vs S&P 500 Equal Weight'); ax2.legend()
+plt.tight_layout()
+st.pyplot(fig)
+
+c1, c2, c3 = st.columns(3)
+c1.metric("Portfolio: final value of 1 dollar", f"{cum['Portfolio'].iloc[-1]:.2f}")
+c2.metric("SPY: final value of 1 dollar", f"{cum[SPY].iloc[-1]:.2f}")
+c3.metric("RSP: final value of 1 dollar", f"{cum[RSP].iloc[-1]:.2f}")
+
+col_a, col_b = st.columns(2)
+with col_a:
+    st.subheader("Measures of each series")
+    st.dataframe(table_1.round(2))
+with col_b:
+    st.subheader("Portfolio relative to each benchmark")
+    st.dataframe(table_2.round(2))
+
+st.subheader("Returns year by year (%)")
+yearly = (1 + perf).groupby(perf.index.year).prod() - 1
+st.dataframe((100 * yearly).round(1))
+
+st.caption(f"Average annual turnover: {100 * turnover.iloc[1:].sum() / (len(returns) / 12):.1f}% | "
+           "Annualized return = 12 x mean monthly return; volatility = sqrt(12) x monthly std; "
+           "beta not annualized; risk-free rate = 13-week T-bill. Past performance does not "
+           "guarantee future results.")
