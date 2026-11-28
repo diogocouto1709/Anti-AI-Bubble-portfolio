@@ -11,7 +11,7 @@ SPY, RSP = 'SPY', 'RSP'
 
 st.set_page_config(page_title="Anti-AI Bubble Portfolio", layout="wide")
 st.title("Anti-AI Bubble Portfolio")
-st.write("Equal-weighted portfolio of US companies outside the AI theme, rebalanced every month, "
+st.write("Equal-weighted portfolio of US companies outside the AI theme, rebalanced back to equal weights, "
          "compared with the S&P 500 (SPY) and the S&P 500 Equal Weight (RSP). "
          "Data: Yahoo Finance, monthly, prices adjusted for dividends and splits.")
 
@@ -35,6 +35,10 @@ tickers = st.sidebar.multiselect("Stocks in the portfolio", ALL_TICKERS, default
 years = st.sidebar.slider("Sample period", 2010, 2025, (2010, 2025))
 tc_bps = st.sidebar.slider("Transaction cost (basis points per trade)", 0, 100, 5)
 tc = tc_bps / 10000
+frequency = st.sidebar.radio("Rebalancing frequency", ["Monthly", "Quarterly", "Annual"], index=0)
+rebalance_months = {"Monthly": list(range(1, 13)),
+                    "Quarterly": [3, 6, 9, 12],
+                    "Annual": [12]}[frequency]
 
 if len(tickers) < 2:
     st.warning("Choose at least 2 stocks.")
@@ -57,14 +61,26 @@ returns = prices[tickers].pct_change().dropna()
 benchmark_returns = prices[[SPY, RSP]].pct_change().dropna()
 rf = (irx.shift(1) / 100 / 12).reindex(returns.index)
 
-# BACKTEST: 1/n weights, rebalanced every month, cost = tc x turnover
+# BACKTEST: 1/n weights, rebalanced at the chosen frequency, cost = tc x turnover
+# Between rebalancing dates the weights drift with prices. With monthly rebalancing
+# this gives exactly the same results as np.dot(weights_target, returns.T) in the notebook.
 n_assets = len(tickers)
 weights_target = np.ones(n_assets) * (1 / n_assets)
-p_gross = pd.Series(np.dot(weights_target, returns.T), index=returns.index)
-weights_drift = (weights_target * (1 + returns)).div(1 + p_gross, axis=0)
-turnover = (weights_drift - weights_target).abs().sum(axis=1)
-turnover.iloc[0] += 1                                  # initial purchase
-p = (p_gross - tc * turnover).rename('Portfolio')
+w = weights_target.copy()
+gross_list, turnover_list = [], []
+for i in range(len(returns)):
+    r = returns.iloc[i].values                    # stock returns this month
+    ptf_ret = np.dot(w, r)                        # portfolio return = weights x returns
+    w = w * (1 + r) / (1 + ptf_ret)               # weights drift with the market
+    traded = 1.0 if i == 0 else 0.0               # initial purchase
+    if returns.index[i].month in rebalance_months:
+        traded += np.abs(weights_target - w).sum()   # trade back to 1/n
+        w = weights_target.copy()
+    gross_list.append(ptf_ret)
+    turnover_list.append(traded)
+p_gross = pd.Series(gross_list, index=returns.index)
+turnover = pd.Series(turnover_list, index=returns.index)
+p = (p_gross - tc * turnover).rename('Portfolio')       # returns net of costs
 s_spy = benchmark_returns[SPY]
 s_rsp = benchmark_returns[RSP]
 
@@ -129,7 +145,17 @@ st.subheader("Returns year by year (%)")
 yearly = (1 + perf).groupby(perf.index.year).prod() - 1
 st.dataframe((100 * yearly).round(1))
 
-st.caption(f"Average annual turnover: {100 * turnover.iloc[1:].sum() / (len(returns) / 12):.1f}% | "
+st.subheader("Drawdowns (% below previous peak)")
+dd = cum / cum.cummax() - 1                         # high-water mark
+fig2, ax = plt.subplots(figsize=(14, 4))
+ax.plot(100 * dd['Portfolio'], label='Portfolio', color='purple')
+ax.plot(100 * dd[SPY], label='S&P 500 (SPY)', color='grey')
+ax.plot(100 * dd[RSP], label='S&P 500 Equal Weight (RSP)', color='orange')
+ax.set_ylabel('% below previous peak'); ax.legend()
+plt.tight_layout()
+st.pyplot(fig2)
+
+st.caption(f"Rebalancing: {frequency.lower()} | Average annual turnover: {100 * turnover.iloc[1:].sum() / (len(returns) / 12):.1f}% | "
            "Annualized return = 12 x mean monthly return; volatility = sqrt(12) x monthly std; "
            "beta not annualized; risk-free rate = 13-week T-bill. Past performance does not "
            "guarantee future results.")
