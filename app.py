@@ -19,7 +19,7 @@ st.write("Equal-weighted portfolio of US companies outside the AI theme, rebalan
 # DATA (downloaded once and cached)
 @st.cache_data(ttl=24 * 3600)
 def load_data():
-    start, end = "2010-01-01", "2026-01-01"          # end is exclusive -> December 2025
+    start, end = "2009-12-01", "2026-01-01"          # first return = January 2010; end is exclusive -> December 2025
     prices = yf.download(ALL_TICKERS + [SPY, RSP], start=start, end=end,
                          interval='1mo', auto_adjust=True, progress=False)['Close']
     prices = prices.tz_localize(None)
@@ -88,19 +88,22 @@ s_rsp = benchmark_returns[RSP]
 # PERFORMANCE MEASURES (same formulas as the notebook)
 def standalone(r, rf):
     ex_r = r - rf
-    cum_r = (1 + r).cumprod()
+    cum_r = np.concatenate([[1.0], (1 + r).cumprod().values])    # starts at 1, like cum
+    max_dd = (cum_r / np.maximum.accumulate(cum_r) - 1).min()    # largest fall from a previous peak
     return [100 * 12 * r.mean(), 100 * np.sqrt(12) * r.std(),
             (12 * ex_r.mean()) / (np.sqrt(12) * ex_r.std()),
-            100 * (cum_r / cum_r.cummax() - 1).min(), 100 * r.min()]
+            100 * max_dd, 100 * r.min()]
 
 
 def relative(r, b, rf):
     ex_r, ex_b = r - rf, b - rf
     beta = ex_r.cov(ex_b) / ex_b.var()
     alpha = ex_r.mean() - beta * ex_b.mean()
-    te = r - b
-    ir = (12 * te.mean()) / (np.sqrt(12) * te.std())
-    return [beta, 1200 * alpha, ir, 100 * np.sqrt(12) * te.std()]
+    resid = ex_r - alpha - beta * ex_b                   # epsilon
+    active = r - b                                       # active return
+    ir = (12 * active.mean()) / (np.sqrt(12) * active.std())
+    appraisal = (12 * alpha) / (np.sqrt(12) * resid.std())   # alpha / sigma(epsilon)
+    return [beta, 1200 * alpha, ir, appraisal, 100 * np.sqrt(12) * active.std()]
 
 
 table_1 = pd.DataFrame({'Portfolio': standalone(p, rf), 'SPY': standalone(s_spy, rf),
@@ -108,7 +111,8 @@ table_1 = pd.DataFrame({'Portfolio': standalone(p, rf), 'SPY': standalone(s_spy,
                        index=['Annualized return (%)', 'Volatility (%)', 'Sharpe ratio',
                               'Max drawdown (%)', 'Worst month (%)'])
 table_2 = pd.DataFrame({'vs SPY': relative(p, s_spy, rf), 'vs RSP': relative(p, s_rsp, rf)},
-                       index=['Beta', 'Alpha (% p.a.)', 'Information ratio', 'Tracking error (% p.a.)'])
+                       index=['Beta', 'Alpha (% p.a.)', 'Information ratio',
+                              'Appraisal ratio (alpha / sigma(e))', 'Tracking error (% p.a.)'])
 
 # CUMULATIVE PERFORMANCE (all start at 1)
 perf = pd.concat([p, s_spy, s_rsp], axis=1)
